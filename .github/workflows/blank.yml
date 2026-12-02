@@ -126,7 +126,6 @@ jobs:
           import android.content.pm.ResolveInfo;
           import android.graphics.Color;
           import android.graphics.Typeface;
-          import android.graphics.drawable.ColorDrawable;
           import android.graphics.drawable.Drawable;
           import android.graphics.drawable.GradientDrawable;
           import android.os.Bundle;
@@ -138,12 +137,10 @@ jobs:
           import android.view.View;
           import android.view.ViewGroup;
           import android.view.Window;
-          import android.widget.AbsListView;
-          import android.widget.BaseAdapter;
+          import android.view.animation.DecelerateInterpolator;
           import android.widget.FrameLayout;
           import android.widget.ImageView;
           import android.widget.LinearLayout;
-          import android.widget.ListView;
           import android.widget.TextClock;
           import android.widget.TextView;
 
@@ -155,13 +152,16 @@ jobs:
           /**
            * Luxe Home - a one-hand, D-pad-first launcher for small keypad phones.
            *
-           *  UP / DOWN      move through your apps (the gold highlight stays put, the list glides)
+           *  UP / DOWN      move one app (the gold highlight stays put, the apps glide past it)
            *  LEFT / RIGHT   jump a page
            *  CENTER / OK    open the highlighted app
-           *  2-9            jump to the next app starting with that T9 letter group (like texting)
+           *  2-9            jump to the next app starting with that T9 letter group
            *  0              jump back to the top
            *  CALL key       open the dialer
            *  BACK           does nothing (it's your home screen)
+           *
+           * The three visible rows are rebuilt from the selected app on every key press, so the
+           * highlighted app and the one that opens can never drift apart.
            */
           public class MainActivity extends Activity {
 
@@ -171,10 +171,14 @@ jobs:
               private static final int GOLD = 0xFFD9C4A0;            // champagne gold accent
               private static final float BOTTOM_RESERVED = 0.11f;    // share of screen kept free for the soft-key bar
               private static final float CLOCK_ZONE = 0.38f;         // share of usable height for clock + date
-              private static final int VISIBLE_ROWS = 3;             // app rows on screen
               private static final String[] T9 = {
                       "0", "1", "abc2", "def3", "ghi4", "jkl5", "mno6", "pqrs7", "tuv8", "wxyz9"};
               // ----------------------------------------------
+
+              private static final int VISIBLE_ROWS = 3;
+              private static final int STRIP_ROWS = 5;   // 1 hidden above + 3 visible + 1 hidden below
+              private static final int MID = 2;          // index of the highlighted row in the strip
+              private static final int JUMP = 99;        // "not a one-step move": fade instead of slide
 
               private static class App {
                   String label, pkg, cls;
@@ -189,8 +193,8 @@ jobs:
               }
 
               private final List<App> apps = new ArrayList<>();
-              private ListView list;
-              private AppAdapter adapter;
+              private final Row[] rows = new Row[STRIP_ROWS];
+              private LinearLayout strip;
               private int selected = 0;
               private int rowH;
               private int screenW;
@@ -255,8 +259,9 @@ jobs:
                   column.addView(clockBox, new LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT, clockZone));
 
-                  // --- App list with a fixed gold highlight pill ---
+                  // --- App rows with a fixed gold highlight pill ---
                   FrameLayout listBox = new FrameLayout(this);
+                  listBox.setClipChildren(true);
                   column.addView(listBox, new LinearLayout.LayoutParams(
                           ViewGroup.LayoutParams.MATCH_PARENT, rowH * VISIBLE_ROWS));
 
@@ -276,21 +281,17 @@ jobs:
                   plp.rightMargin = margin;
                   listBox.addView(pill, plp);
 
-                  list = new ListView(this);
-                  list.setDivider(null);
-                  list.setDividerHeight(0);
-                  list.setVerticalScrollBarEnabled(false);
-                  list.setOverScrollMode(View.OVER_SCROLL_NEVER);
-                  list.setSelector(new ColorDrawable(0));
-                  list.setCacheColorHint(0);
-                  list.setFocusable(false);
-                  // Spacer rows above and below let the first and last apps sit in the highlight.
-                  list.addHeaderView(spacer(), null, false);
-                  list.addFooterView(spacer(), null, false);
-                  adapter = new AppAdapter();
-                  list.setAdapter(adapter);
-                  listBox.addView(list, new FrameLayout.LayoutParams(
-                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                  strip = new LinearLayout(this);
+                  strip.setOrientation(LinearLayout.VERTICAL);
+                  for (int i = 0; i < STRIP_ROWS; i++) {
+                      rows[i] = makeRow();
+                      strip.addView(rows[i].root, new LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT, rowH));
+                  }
+                  FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, rowH * STRIP_ROWS);
+                  slp.topMargin = -rowH; // one hidden row above the visible window
+                  listBox.addView(strip, slp);
 
                   TextView chevron = new TextView(this);
                   chevron.setText("\u203A");
@@ -310,19 +311,28 @@ jobs:
               @Override
               protected void onResume() {
                   super.onResume();
+                  String key = apps.isEmpty() ? null : keyOf(apps.get(Math.min(selected, apps.size() - 1)));
                   loadApps();
-                  adapter.notifyDataSetChanged();
-                  if (selected >= apps.size()) selected = 0;
-                  select(selected, false);
+                  selected = 0;
+                  if (key != null) {
+                      for (int i = 0; i < apps.size(); i++) {
+                          if (keyOf(apps.get(i)).equals(key)) {
+                              selected = i;
+                              break;
+                          }
+                      }
+                  }
+                  select(selected, 0);
               }
 
               @Override
               protected void onNewIntent(Intent intent) {
                   super.onNewIntent(intent);
                   // Pressing Home brings you back to the top of the list.
-                  loadApps();
-                  adapter.notifyDataSetChanged();
-                  select(0, false);
+                  if (intent != null && intent.hasCategory(Intent.CATEGORY_HOME)) {
+                      loadApps();
+                      select(0, 0);
+                  }
               }
 
               @Override
@@ -369,26 +379,32 @@ jobs:
 
               // ---------------- navigation ----------------
 
+              private boolean wraps() {
+                  return apps.size() >= STRIP_ROWS;
+              }
+
               private void move(int delta) {
                   int n = apps.size();
                   if (n == 0) return;
                   int target = selected + delta;
-                  boolean wrapped = target < 0 || target >= n;
-                  target = ((target % n) + n) % n;
-                  select(target, !wrapped);
+                  target = wraps() ? ((target % n) + n) % n : Math.max(0, Math.min(n - 1, target));
+                  if (target == selected) return;
+                  select(target, delta);
               }
 
               private void page(int delta) {
                   int n = apps.size();
                   if (n == 0) return;
-                  select(Math.max(0, Math.min(n - 1, selected + delta)), true);
+                  int target = Math.max(0, Math.min(n - 1, selected + delta));
+                  if (target == selected) return;
+                  select(target, JUMP);
               }
 
               private void jumpTo(int digit) {
                   int n = apps.size();
                   if (n == 0) return;
                   if (digit == 0) {
-                      select(0, false);
+                      if (selected != 0) select(0, JUMP);
                       return;
                   }
                   String letters = T9[digit];
@@ -397,21 +413,27 @@ jobs:
                       String label = apps.get(idx).label;
                       if (!label.isEmpty()
                               && letters.indexOf(Character.toLowerCase(label.charAt(0))) >= 0) {
-                          select(idx, Math.abs(idx - selected) <= 8);
+                          select(idx, JUMP);
                           return;
                       }
                   }
               }
 
-              private void select(int index, boolean smooth) {
-                  if (apps.isEmpty()) return;
+              /** Make 'index' the highlighted app. delta = +1/-1 slides, JUMP fades, 0 does not animate. */
+              private void select(int index, int delta) {
                   selected = index;
-                  refreshRows();
-                  // +1 because of the header spacer row.
-                  if (smooth) {
-                      list.smoothScrollToPositionFromTop(selected + 1, rowH, 170);
+                  bind();
+                  strip.animate().cancel();
+                  strip.setAlpha(1f);
+                  strip.setTranslationY(0f);
+                  if (apps.isEmpty() || delta == 0) return;
+                  if (Math.abs(delta) == 1) {
+                      strip.setTranslationY(delta * rowH);
+                      strip.animate().translationY(0f).setDuration(130)
+                              .setInterpolator(new DecelerateInterpolator()).start();
                   } else {
-                      list.setSelectionFromTop(selected + 1, rowH);
+                      strip.setAlpha(0.2f);
+                      strip.animate().alpha(1f).setDuration(160).start();
                   }
               }
 
@@ -430,6 +452,10 @@ jobs:
               }
 
               // ---------------- data ----------------
+
+              private String keyOf(App a) {
+                  return a.pkg + "/" + a.cls;
+              }
 
               private void loadApps() {
                   PackageManager pm = getPackageManager();
@@ -452,29 +478,37 @@ jobs:
                           return x.label.compareToIgnoreCase(y.label);
                       }
                   });
+                  if (selected >= apps.size()) selected = 0;
               }
 
-              // ---------------- list rendering ----------------
+              // ---------------- rendering ----------------
 
-              private View spacer() {
-                  View v = new View(this);
-                  v.setLayoutParams(new AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowH));
-                  return v;
+              /** Which app sits 'off' rows away from the highlighted one, or -1 for none. */
+              private int indexFor(int off) {
+                  int n = apps.size();
+                  if (n == 0) return -1;
+                  int idx = selected + off;
+                  if (wraps()) return ((idx % n) + n) % n;
+                  return (idx >= 0 && idx < n) ? idx : -1;
               }
 
-              private void style(Row r, boolean isSelected) {
-                  r.root.setAlpha(isSelected ? 1f : 0.42f);
-                  r.label.setTypeface(isSelected ? fontSelected : fontNormal);
-              }
-
-              private void refreshRows() {
-                  int first = list.getFirstVisiblePosition();
-                  for (int i = 0; i < list.getChildCount(); i++) {
-                      int adapterIndex = first + i - 1; // header offset
-                      View c = list.getChildAt(i);
-                      if (adapterIndex >= 0 && adapterIndex < apps.size() && c.getTag() instanceof Row) {
-                          style((Row) c.getTag(), adapterIndex == selected);
+              private void bind() {
+                  for (int k = 0; k < STRIP_ROWS; k++) {
+                      Row r = rows[k];
+                      int off = k - MID;
+                      int idx = indexFor(off);
+                      if (idx < 0) {
+                          r.root.setVisibility(View.INVISIBLE);
+                          continue;
                       }
+                      r.root.setVisibility(View.VISIBLE);
+                      App a = apps.get(idx);
+                      if (a.icon == null) a.icon = a.info.loadIcon(getPackageManager());
+                      r.icon.setImageDrawable(a.icon);
+                      r.label.setText(a.label);
+                      boolean sel = off == 0;
+                      r.root.setAlpha(sel ? 1f : 0.42f);
+                      r.label.setTypeface(sel ? fontSelected : fontNormal);
                   }
               }
 
@@ -483,7 +517,6 @@ jobs:
                   LinearLayout row = new LinearLayout(this);
                   row.setOrientation(LinearLayout.HORIZONTAL);
                   row.setGravity(Gravity.CENTER_VERTICAL);
-                  row.setLayoutParams(new AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowH));
                   row.setPadding(Math.round(screenW * 0.075f), 0, Math.round(screenW * 0.15f), 0);
 
                   int tile = Math.round(rowH * 0.68f);
@@ -512,41 +545,6 @@ jobs:
                   r.icon = icon;
                   r.label = label;
                   return r;
-              }
-
-              private class AppAdapter extends BaseAdapter {
-                  @Override
-                  public int getCount() {
-                      return apps.size();
-                  }
-
-                  @Override
-                  public Object getItem(int position) {
-                      return apps.get(position);
-                  }
-
-                  @Override
-                  public long getItemId(int position) {
-                      return position;
-                  }
-
-                  @Override
-                  public View getView(int position, View convertView, ViewGroup parent) {
-                      Row r;
-                      if (convertView == null) {
-                          r = makeRow();
-                          convertView = r.root;
-                          convertView.setTag(r);
-                      } else {
-                          r = (Row) convertView.getTag();
-                      }
-                      App a = apps.get(position);
-                      if (a.icon == null) a.icon = a.info.loadIcon(getPackageManager());
-                      r.icon.setImageDrawable(a.icon);
-                      r.label.setText(a.label);
-                      style(r, position == selected);
-                      return convertView;
-                  }
               }
 
               private int statusBarHeight() {
