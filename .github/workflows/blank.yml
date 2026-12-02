@@ -143,6 +143,7 @@ jobs:
           import android.widget.LinearLayout;
           import android.widget.TextClock;
           import android.widget.TextView;
+          import android.widget.Toast;
 
           import java.util.ArrayList;
           import java.util.Collections;
@@ -175,6 +176,10 @@ jobs:
                       "0", "1", "abc2", "def3", "ghi4", "jkl5", "mno6", "pqrs7", "tuv8", "wxyz9"};
               // ----------------------------------------------
 
+              // While true, a small message shows which key you pressed and which app is opening.
+              // Handy for checking the keys on your phone. Set to false once everything works.
+              private static final boolean DEBUG_KEYS = true;
+
               private static final int VISIBLE_ROWS = 3;
               private static final int STRIP_ROWS = 5;   // 1 hidden above + 3 visible + 1 hidden below
               private static final int MID = 2;          // index of the highlighted row in the strip
@@ -200,6 +205,7 @@ jobs:
               private int screenW;
               private Typeface fontSelected;
               private Typeface fontNormal;
+              private Toast toast;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -359,6 +365,9 @@ jobs:
                               return true;
                           case KeyEvent.KEYCODE_DPAD_CENTER:
                           case KeyEvent.KEYCODE_ENTER:
+                          case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                          case KeyEvent.KEYCODE_BUTTON_A:
+                          case KeyEvent.KEYCODE_BUTTON_SELECT:
                               if (e.getRepeatCount() == 0) launch(selected);
                               return true;
                           case KeyEvent.KEYCODE_CALL:
@@ -371,6 +380,9 @@ jobs:
                               if (k >= KeyEvent.KEYCODE_0 && k <= KeyEvent.KEYCODE_9) {
                                   jumpTo(k - KeyEvent.KEYCODE_0);
                                   return true;
+                              }
+                              if (DEBUG_KEYS && e.getRepeatCount() == 0) {
+                                  say("Key: " + KeyEvent.keyCodeToString(k));
                               }
                       }
                   }
@@ -438,17 +450,35 @@ jobs:
               }
 
               private void launch(int index) {
-                  if (index < 0 || index >= apps.size()) return;
-                  App a = apps.get(index);
-                  Intent i = new Intent(Intent.ACTION_MAIN)
-                          .addCategory(Intent.CATEGORY_LAUNCHER)
-                          .setClassName(a.pkg, a.cls)
-                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                                  | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-                  try {
-                      startActivity(i);
-                  } catch (ActivityNotFoundException ignored) {
+                  if (index < 0 || index >= apps.size()) {
+                      say("No app selected");
+                      return;
                   }
+                  App a = apps.get(index);
+                  if (DEBUG_KEYS) say("Opening " + a.label);
+                  try {
+                      Intent i = new Intent(Intent.ACTION_MAIN)
+                              .addCategory(Intent.CATEGORY_LAUNCHER)
+                              .setClassName(a.pkg, a.cls)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                                      | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                      startActivity(i);
+                  } catch (Exception first) {
+                      try {
+                          Intent i = getPackageManager().getLaunchIntentForPackage(a.pkg);
+                          if (i == null) throw first;
+                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          startActivity(i);
+                      } catch (Exception second) {
+                          say("Couldn't open " + a.label);
+                      }
+                  }
+              }
+
+              private void say(String message) {
+                  if (toast != null) toast.cancel();
+                  toast = Toast.makeText(this, message, Toast.LENGTH_SHORT);
+                  toast.show();
               }
 
               // ---------------- data ----------------
