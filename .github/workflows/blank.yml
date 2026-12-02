@@ -1,0 +1,569 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Accept Android SDK licences
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Create the launcher project files
+        run: |
+          set -e
+          cat > settings.gradle.kts <<'EOF_FILE_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LuxeLauncher"
+          include(":app")
+          EOF_FILE_0
+          cat > build.gradle.kts <<'EOF_FILE_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+          }
+          EOF_FILE_1
+          cat > gradle.properties <<'EOF_FILE_2'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          EOF_FILE_2
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE_3'
+          plugins {
+              id("com.android.application")
+          }
+
+          android {
+              namespace = "com.example.luxelauncher"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.luxelauncher"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          EOF_FILE_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature
+                  android:name="android.hardware.touchscreen"
+                  android:required="false" />
+
+              <!-- Lets the launcher see the other installed apps (Android 11+) -->
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Luxe Home"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:stateNotNeeded="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE_4
+          mkdir -p app/src/main/java/com/example/luxelauncher
+          cat > app/src/main/java/com/example/luxelauncher/MainActivity.java <<'EOF_FILE_5'
+          package com.example.luxelauncher;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Bundle;
+          import android.text.TextUtils;
+          import android.util.DisplayMetrics;
+          import android.util.TypedValue;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.Window;
+          import android.widget.AbsListView;
+          import android.widget.BaseAdapter;
+          import android.widget.FrameLayout;
+          import android.widget.ImageView;
+          import android.widget.LinearLayout;
+          import android.widget.ListView;
+          import android.widget.TextClock;
+          import android.widget.TextView;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.Comparator;
+          import java.util.List;
+
+          /**
+           * Luxe Home - a one-hand, D-pad-first launcher for small keypad phones.
+           *
+           *  UP / DOWN      move through your apps (the gold highlight stays put, the list glides)
+           *  LEFT / RIGHT   jump a page
+           *  CENTER / OK    open the highlighted app
+           *  2-9            jump to the next app starting with that T9 letter group (like texting)
+           *  0              jump back to the top
+           *  CALL key       open the dialer
+           *  BACK           does nothing (it's your home screen)
+           */
+          public class MainActivity extends Activity {
+
+              // ---------- Look & feel: tweak these ----------
+              private static final int BG_TOP = 0xFF05060A;          // near-black
+              private static final int BG_BOTTOM = 0xFF182033;       // deep midnight blue
+              private static final int GOLD = 0xFFD9C4A0;            // champagne gold accent
+              private static final float BOTTOM_RESERVED = 0.11f;    // share of screen kept free for the soft-key bar
+              private static final float CLOCK_ZONE = 0.38f;         // share of usable height for clock + date
+              private static final int VISIBLE_ROWS = 3;             // app rows on screen
+              private static final String[] T9 = {
+                      "0", "1", "abc2", "def3", "ghi4", "jkl5", "mno6", "pqrs7", "tuv8", "wxyz9"};
+              // ----------------------------------------------
+
+              private static class App {
+                  String label, pkg, cls;
+                  ResolveInfo info;
+                  Drawable icon;
+              }
+
+              private static class Row {
+                  LinearLayout root;
+                  ImageView icon;
+                  TextView label;
+              }
+
+              private final List<App> apps = new ArrayList<>();
+              private ListView list;
+              private AppAdapter adapter;
+              private int selected = 0;
+              private int rowH;
+              private int screenW;
+              private Typeface fontSelected;
+              private Typeface fontNormal;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  Window w = getWindow();
+                  w.setStatusBarColor(BG_TOP);
+                  w.setNavigationBarColor(BG_BOTTOM);
+
+                  fontSelected = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+                  fontNormal = Typeface.create("sans-serif-light", Typeface.NORMAL);
+
+                  // Everything is sized as a share of the real screen, so it adapts to 240x320,
+                  // to a changed display density, or to a different phone.
+                  DisplayMetrics dm = getResources().getDisplayMetrics();
+                  screenW = dm.widthPixels;
+                  int screenH = dm.heightPixels;
+                  int bottom = Math.round(screenH * BOTTOM_RESERVED);
+                  int usable = screenH - statusBarHeight() - bottom;
+                  int clockZone = Math.round(usable * CLOCK_ZONE);
+                  rowH = Math.round((usable - clockZone) / (float) VISIBLE_ROWS);
+
+                  FrameLayout root = new FrameLayout(this);
+                  root.setBackground(new GradientDrawable(
+                          GradientDrawable.Orientation.TOP_BOTTOM, new int[]{BG_TOP, BG_BOTTOM}));
+
+                  LinearLayout column = new LinearLayout(this);
+                  column.setOrientation(LinearLayout.VERTICAL);
+                  column.setPadding(0, 0, 0, bottom);
+                  root.addView(column, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  // --- Clock + date ---
+                  LinearLayout clockBox = new LinearLayout(this);
+                  clockBox.setOrientation(LinearLayout.VERTICAL);
+                  clockBox.setGravity(Gravity.CENTER);
+
+                  TextClock clock = new TextClock(this);
+                  clock.setFormat12Hour("h:mm");
+                  clock.setFormat24Hour("HH:mm");
+                  clock.setTextColor(Color.WHITE);
+                  clock.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
+                  clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, clockZone * 0.50f);
+                  clock.setIncludeFontPadding(false);
+                  clockBox.addView(clock);
+
+                  TextClock date = new TextClock(this);
+                  date.setFormat12Hour("EEEE, d MMMM");
+                  date.setFormat24Hour("EEEE, d MMMM");
+                  date.setTextColor(GOLD);
+                  date.setTextSize(TypedValue.COMPLEX_UNIT_PX, clockZone * 0.13f);
+                  date.setLetterSpacing(0.08f);
+                  date.setIncludeFontPadding(false);
+                  date.setPadding(0, Math.round(clockZone * 0.05f), 0, 0);
+                  clockBox.addView(date);
+
+                  column.addView(clockBox, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, clockZone));
+
+                  // --- App list with a fixed gold highlight pill ---
+                  FrameLayout listBox = new FrameLayout(this);
+                  column.addView(listBox, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, rowH * VISIBLE_ROWS));
+
+                  int pad = Math.round(rowH * 0.06f);
+                  int margin = Math.round(screenW * 0.035f);
+
+                  View pill = new View(this);
+                  GradientDrawable pg = new GradientDrawable();
+                  pg.setColor(0x24FFFFFF);
+                  pg.setCornerRadius(rowH * 0.32f);
+                  pg.setStroke(Math.max(1, Math.round(rowH * 0.02f)), 0x99D9C4A0);
+                  pill.setBackground(pg);
+                  FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, rowH - 2 * pad);
+                  plp.topMargin = rowH + pad;
+                  plp.leftMargin = margin;
+                  plp.rightMargin = margin;
+                  listBox.addView(pill, plp);
+
+                  list = new ListView(this);
+                  list.setDivider(null);
+                  list.setDividerHeight(0);
+                  list.setVerticalScrollBarEnabled(false);
+                  list.setOverScrollMode(View.OVER_SCROLL_NEVER);
+                  list.setSelector(new ColorDrawable(0));
+                  list.setCacheColorHint(0);
+                  list.setFocusable(false);
+                  // Spacer rows above and below let the first and last apps sit in the highlight.
+                  list.addHeaderView(spacer(), null, false);
+                  list.addFooterView(spacer(), null, false);
+                  adapter = new AppAdapter();
+                  list.setAdapter(adapter);
+                  listBox.addView(list, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  TextView chevron = new TextView(this);
+                  chevron.setText("\u203A");
+                  chevron.setTextColor(GOLD);
+                  chevron.setTextSize(TypedValue.COMPLEX_UNIT_PX, rowH * 0.5f);
+                  chevron.setGravity(Gravity.CENTER_VERTICAL);
+                  chevron.setIncludeFontPadding(false);
+                  FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT, rowH, Gravity.TOP | Gravity.END);
+                  clp.topMargin = rowH;
+                  clp.rightMargin = Math.round(screenW * 0.075f);
+                  listBox.addView(chevron, clp);
+
+                  setContentView(root);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  loadApps();
+                  adapter.notifyDataSetChanged();
+                  if (selected >= apps.size()) selected = 0;
+                  select(selected, false);
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  // Pressing Home brings you back to the top of the list.
+                  loadApps();
+                  adapter.notifyDataSetChanged();
+                  select(0, false);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  // A home screen has nowhere to go back to.
+              }
+
+              @Override
+              public boolean dispatchKeyEvent(KeyEvent e) {
+                  if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                      int k = e.getKeyCode();
+                      switch (k) {
+                          case KeyEvent.KEYCODE_DPAD_UP:
+                              move(-1);
+                              return true;
+                          case KeyEvent.KEYCODE_DPAD_DOWN:
+                              move(1);
+                              return true;
+                          case KeyEvent.KEYCODE_DPAD_LEFT:
+                              page(-VISIBLE_ROWS);
+                              return true;
+                          case KeyEvent.KEYCODE_DPAD_RIGHT:
+                              page(VISIBLE_ROWS);
+                              return true;
+                          case KeyEvent.KEYCODE_DPAD_CENTER:
+                          case KeyEvent.KEYCODE_ENTER:
+                              if (e.getRepeatCount() == 0) launch(selected);
+                              return true;
+                          case KeyEvent.KEYCODE_CALL:
+                              try {
+                                  startActivity(new Intent(Intent.ACTION_DIAL));
+                              } catch (ActivityNotFoundException ignored) {
+                              }
+                              return true;
+                          default:
+                              if (k >= KeyEvent.KEYCODE_0 && k <= KeyEvent.KEYCODE_9) {
+                                  jumpTo(k - KeyEvent.KEYCODE_0);
+                                  return true;
+                              }
+                      }
+                  }
+                  return super.dispatchKeyEvent(e);
+              }
+
+              // ---------------- navigation ----------------
+
+              private void move(int delta) {
+                  int n = apps.size();
+                  if (n == 0) return;
+                  int target = selected + delta;
+                  boolean wrapped = target < 0 || target >= n;
+                  target = ((target % n) + n) % n;
+                  select(target, !wrapped);
+              }
+
+              private void page(int delta) {
+                  int n = apps.size();
+                  if (n == 0) return;
+                  select(Math.max(0, Math.min(n - 1, selected + delta)), true);
+              }
+
+              private void jumpTo(int digit) {
+                  int n = apps.size();
+                  if (n == 0) return;
+                  if (digit == 0) {
+                      select(0, false);
+                      return;
+                  }
+                  String letters = T9[digit];
+                  for (int i = 1; i <= n; i++) {
+                      int idx = (selected + i) % n;
+                      String label = apps.get(idx).label;
+                      if (!label.isEmpty()
+                              && letters.indexOf(Character.toLowerCase(label.charAt(0))) >= 0) {
+                          select(idx, Math.abs(idx - selected) <= 8);
+                          return;
+                      }
+                  }
+              }
+
+              private void select(int index, boolean smooth) {
+                  if (apps.isEmpty()) return;
+                  selected = index;
+                  refreshRows();
+                  // +1 because of the header spacer row.
+                  if (smooth) {
+                      list.smoothScrollToPositionFromTop(selected + 1, rowH, 170);
+                  } else {
+                      list.setSelectionFromTop(selected + 1, rowH);
+                  }
+              }
+
+              private void launch(int index) {
+                  if (index < 0 || index >= apps.size()) return;
+                  App a = apps.get(index);
+                  Intent i = new Intent(Intent.ACTION_MAIN)
+                          .addCategory(Intent.CATEGORY_LAUNCHER)
+                          .setClassName(a.pkg, a.cls)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                                  | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+                  try {
+                      startActivity(i);
+                  } catch (ActivityNotFoundException ignored) {
+                  }
+              }
+
+              // ---------------- data ----------------
+
+              private void loadApps() {
+                  PackageManager pm = getPackageManager();
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  List<ResolveInfo> found = pm.queryIntentActivities(q, 0);
+                  apps.clear();
+                  for (ResolveInfo ri : found) {
+                      if (ri.activityInfo.packageName.equals(getPackageName())) continue;
+                      App a = new App();
+                      a.info = ri;
+                      a.pkg = ri.activityInfo.packageName;
+                      a.cls = ri.activityInfo.name;
+                      CharSequence l = ri.loadLabel(pm);
+                      a.label = l == null ? a.pkg : l.toString();
+                      apps.add(a);
+                  }
+                  Collections.sort(apps, new Comparator<App>() {
+                      @Override
+                      public int compare(App x, App y) {
+                          return x.label.compareToIgnoreCase(y.label);
+                      }
+                  });
+              }
+
+              // ---------------- list rendering ----------------
+
+              private View spacer() {
+                  View v = new View(this);
+                  v.setLayoutParams(new AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowH));
+                  return v;
+              }
+
+              private void style(Row r, boolean isSelected) {
+                  r.root.setAlpha(isSelected ? 1f : 0.42f);
+                  r.label.setTypeface(isSelected ? fontSelected : fontNormal);
+              }
+
+              private void refreshRows() {
+                  int first = list.getFirstVisiblePosition();
+                  for (int i = 0; i < list.getChildCount(); i++) {
+                      int adapterIndex = first + i - 1; // header offset
+                      View c = list.getChildAt(i);
+                      if (adapterIndex >= 0 && adapterIndex < apps.size() && c.getTag() instanceof Row) {
+                          style((Row) c.getTag(), adapterIndex == selected);
+                      }
+                  }
+              }
+
+              private Row makeRow() {
+                  Row r = new Row();
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setLayoutParams(new AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, rowH));
+                  row.setPadding(Math.round(screenW * 0.075f), 0, Math.round(screenW * 0.15f), 0);
+
+                  int tile = Math.round(rowH * 0.68f);
+                  ImageView icon = new ImageView(this);
+                  icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  int ip = Math.round(tile * 0.14f);
+                  icon.setPadding(ip, ip, ip, ip);
+                  GradientDrawable tb = new GradientDrawable();
+                  tb.setColor(0x1AFFFFFF);
+                  tb.setCornerRadius(tile * 0.28f);
+                  icon.setBackground(tb);
+                  row.addView(icon, new LinearLayout.LayoutParams(tile, tile));
+
+                  TextView label = new TextView(this);
+                  label.setTextColor(Color.WHITE);
+                  label.setTextSize(TypedValue.COMPLEX_UNIT_PX, rowH * 0.29f);
+                  label.setSingleLine(true);
+                  label.setEllipsize(TextUtils.TruncateAt.END);
+                  label.setIncludeFontPadding(false);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                  lp.leftMargin = Math.round(rowH * 0.26f);
+                  row.addView(label, lp);
+
+                  r.root = row;
+                  r.icon = icon;
+                  r.label = label;
+                  return r;
+              }
+
+              private class AppAdapter extends BaseAdapter {
+                  @Override
+                  public int getCount() {
+                      return apps.size();
+                  }
+
+                  @Override
+                  public Object getItem(int position) {
+                      return apps.get(position);
+                  }
+
+                  @Override
+                  public long getItemId(int position) {
+                      return position;
+                  }
+
+                  @Override
+                  public View getView(int position, View convertView, ViewGroup parent) {
+                      Row r;
+                      if (convertView == null) {
+                          r = makeRow();
+                          convertView = r.root;
+                          convertView.setTag(r);
+                      } else {
+                          r = (Row) convertView.getTag();
+                      }
+                      App a = apps.get(position);
+                      if (a.icon == null) a.icon = a.info.loadIcon(getPackageManager());
+                      r.icon.setImageDrawable(a.icon);
+                      r.label.setText(a.label);
+                      style(r, position == selected);
+                      return convertView;
+                  }
+              }
+
+              private int statusBarHeight() {
+                  int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+                  return id > 0 ? getResources().getDimensionPixelSize(id) : 0;
+              }
+          }
+          EOF_FILE_5
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LuxeHome-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
